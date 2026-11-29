@@ -26,18 +26,28 @@ def _matched_indices(cosines: np.ndarray, threshold: float) -> tuple[np.ndarray,
     return rows[real], columns[real]
 
 
-def all_correct_matches(
+@dataclass(frozen=True)
+class MatchCounts:
+    cm: int
+    fa: int
+    me: int
+    ee: int
+
+    @property
+    def score(self) -> float:
+        if not self.cm:
+            return 0.0
+        return 2 * self.cm / (2 * self.cm + 2 * self.ee + self.me + self.fa)
+
+
+def count_matches(
     predicted: np.ndarray, reference: np.ndarray, similarities: np.ndarray, threshold: float,
-) -> bool:
-    """Test the §4.3 filter using the same assignment as the full ECD diagnosis."""
-    if not len(predicted) or len(predicted) != len(reference):
-        return False
+) -> MatchCounts:
+    """Count the four ECD sets using the same assignment as the full diagnosis."""
     cosines = np.clip(similarities, -1.0, 1.0)
-    eligible = (cosines > threshold) & (predicted[:, None] == reference[None, :])
-    if not eligible.any(axis=0).all() or not eligible.any(axis=1).all():
-        return False
     rows, columns = _matched_indices(cosines, threshold)
-    return len(rows) == len(predicted) and np.array_equal(predicted[rows], reference[columns])
+    cm = int(np.count_nonzero(predicted[rows] == reference[columns]))
+    return MatchCounts(cm=cm, fa=len(rows) - cm, me=len(reference) - len(rows), ee=len(predicted) - len(rows))
 
 
 def match_entities(

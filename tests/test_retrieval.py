@@ -6,21 +6,29 @@ from unittest.mock import patch
 
 import numpy as np
 
-from dpo_clin.matching import Entity, all_correct_matches
+from dpo_clin.matching import Entity, MatchCounts, count_matches
 from dpo_clin.retrieval import main
 
 
 class RetrievalTests(unittest.TestCase):
     def test_text_filter_uses_ecd_assignment_before_checking_assertions(self):
         assertions = np.array([False, True])
-        self.assertFalse(all_correct_matches(assertions, assertions, np.array([[0.6, 0.9], [0.9, 0.6]]), 0.4))
-        self.assertFalse(all_correct_matches(assertions, assertions, np.diag([0.9, 0.4]), 0.4))
-        self.assertTrue(all_correct_matches(assertions, assertions, np.diag([0.9, 0.8]), 0.4))
+        self.assertEqual(count_matches(assertions, assertions, np.array([[0.6, 0.9], [0.9, 0.6]]), 0.4),
+                         MatchCounts(cm=0, fa=2, me=0, ee=0))
+        self.assertEqual(count_matches(assertions, assertions, np.diag([0.9, 0.4]), 0.4),
+                         MatchCounts(cm=1, fa=0, me=1, ee=1))
+
+    def test_weighted_score_and_strict_boundary(self):
+        self.assertEqual(MatchCounts(cm=0, fa=0, me=0, ee=0).score, 0)
+        self.assertEqual(MatchCounts(cm=9, fa=0, me=0, ee=1).score, 0.9)
+        self.assertGreater(MatchCounts(cm=5, fa=0, me=1, ee=0).score, 0.9)
+        self.assertLess(MatchCounts(cm=5, fa=0, me=0, ee=1).score, 0.9)
 
     def test_cli_ranks_only_training_images_that_pass_ecd(self):
         present = Entity("effusion", "DISEASE", "Present")
         absent = Entity("effusion", "NON-DISEASE", "Absent")
-        reports = {"predicted": [present], "concordant": [present], "contradicts": [absent], "empty": []}
+        reports = {"predicted": [present] * 5, "concordant": [present] * 5, "contradicts": [absent] * 5,
+                   "near": [present] * 6, "empty": []}
         seen_images = []
 
         class TextFeatures:
@@ -33,7 +41,7 @@ class RetrievalTests(unittest.TestCase):
         class VisualFeatures:
             def encode(self, paths):
                 vectors = {"anchor.png": [1, 0], "anchor-side.png": [0, 1],
-                           "weaker.png": [0.8, 0.6], "matched.png": [0, 1]}
+                           "weaker.png": [0.8, 0.6], "matched.png": [0.1, np.sqrt(0.99)], "near.png": [0, 1]}
                 seen_images.extend(path.name for path in paths)
                 return np.array([vectors[path.name] for path in paths])
 
@@ -49,6 +57,7 @@ class RetrievalTests(unittest.TestCase):
                     {"id": "contradiction", "image_path": "never-score.png", "report": "contradicts"},
                     {"id": "weaker", "image_path": "weaker.png", "report": "concordant"},
                     {"id": "winner", "image_path": ["weaker.png", "matched.png"], "report": "concordant"},
+                    {"id": "near", "image_path": "near.png", "report": "near"},
                 ],
                 "test": [
                     {"id": "query", "image_path": ["anchor.png", "anchor-side.png"]},
@@ -63,20 +72,28 @@ class RetrievalTests(unittest.TestCase):
             with patch("dpo_clin.retrieval.RaTEFeatures", return_value=TextFeatures()), patch(
                 "dpo_clin.retrieval.MedKLIPSpatialEncoder", return_value=VisualFeatures(),
             ):
-                self.assertEqual(main([
+                argv = [
                     "--query-annotation", str(annotation), "--train-annotation", str(annotation),
                     "--query-image-root", str(root), "--train-image-root", str(root),
                     "--predictions", str(predictions), "--rewrites", str(rewrites),
-                    "--medklip-checkpoint", str(checkpoint), "--output", str(output), "--image-batch-size", "1",
-                ]), 0)
-            found, missing = json.loads(output.read_text(encoding="utf-8"))["cases"]
+                    "--medklip-checkpoint", str(checkpoint), "--image-batch-size", "1",
+                ]
+                self.assertEqual(main([*argv, "--output", str(output)]), 0)
+                found, missing = json.loads(output.read_text(encoding="utf-8"))["cases"]
+                strict_output = root / "strict.json"
+                self.assertEqual(main([*argv, "--strict-text", "--output", str(strict_output)]), 0)
+                strict_found = json.loads(strict_output.read_text(encoding="utf-8"))["cases"][0]
 
-        self.assertEqual(found["text_candidate_count"], 2)
-        self.assertEqual(found["retrieved_case_id"], "winner")
+        self.assertEqual(strict_found["text_candidate_count"], 2)
+        self.assertEqual(strict_found["retrieved_case_id"], "winner")
+        self.assertEqual(found["text_candidate_count"], 3)
+        self.assertEqual(found["retrieved_case_id"], "near")
         self.assertEqual(Path(found["matched_query_image_path"]).name, "anchor-side.png")
-        self.assertEqual(Path(found["matched_retrieved_image_path"]).name, "matched.png")
+        self.assertEqual(Path(found["matched_retrieved_image_path"]).name, "near.png")
         self.assertEqual(found["visual_similarity"], 1.0)
+        self.assertEqual(found["text_score"], 10 / 11)
+        self.assertEqual(found["text_ecd_counts"], {"CM": 5, "FA": 0, "ME": 1, "EE": 0})
         self.assertEqual(found["rewritten_gt"], "GT")
         self.assertEqual(missing["text_candidate_count"], 0)
         self.assertIsNone(missing["retrieved_case_id"])
-        self.assertEqual(set(seen_images), {"anchor.png", "anchor-side.png", "weaker.png", "matched.png"})
+        self.assertEqual(set(seen_images), {"anchor.png", "anchor-side.png", "weaker.png", "matched.png", "near.png"})
