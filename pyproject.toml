@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "dpo-clin"
 version = "0.1.0"
-description = "Entity-level Clinical Diagnostic and report rewriting for DPO-Clin"
+description = "Entity-level Clinical Diagnostic, report rewriting, and two-stage retrieval for DPO-Clin"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
@@ -24,9 +24,15 @@ ratescore = [
     "transformers>=4.51,<5",
     "sentencepiece>=0.2,<1",
 ]
+retrieval = [
+    "torch>=2.6,<3",
+    "torchvision>=0.21,<1",
+    "Pillow>=9.5",
+]
 
 [project.scripts]
 dpo-clin-ecd = "dpo_clin.cli:main"
+dpo-clin-retrieve = "dpo_clin.retrieval:main"
 
 [tool.setuptools.packages.find]
 include = ["dpo_clin*"]

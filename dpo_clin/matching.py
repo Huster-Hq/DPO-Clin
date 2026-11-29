@@ -14,6 +14,32 @@ class Entity:
     assertion: Literal["Present", "Absent"]
 
 
+def _matched_indices(cosines: np.ndarray, threshold: float) -> tuple[np.ndarray, np.ndarray]:
+    n_pred, n_ref = cosines.shape
+    # One dummy per prediction makes it possible to leave any entity unmatched.
+    # Losing one real match costs more than changing all real cosine distances.
+    unmatched_cost = 2 * min(n_pred, n_ref) + 1
+    costs = np.full((n_pred, n_ref + n_pred), unmatched_cost, dtype=float)
+    costs[:, :n_ref] = np.where(cosines > threshold, 1 - cosines, np.inf)
+    rows, columns = linear_sum_assignment(costs)
+    real = columns < n_ref
+    return rows[real], columns[real]
+
+
+def all_correct_matches(
+    predicted: np.ndarray, reference: np.ndarray, similarities: np.ndarray, threshold: float,
+) -> bool:
+    """Test the §4.3 filter using the same assignment as the full ECD diagnosis."""
+    if not len(predicted) or len(predicted) != len(reference):
+        return False
+    cosines = np.clip(similarities, -1.0, 1.0)
+    eligible = (cosines > threshold) & (predicted[:, None] == reference[None, :])
+    if not eligible.any(axis=0).all() or not eligible.any(axis=1).all():
+        return False
+    rows, columns = _matched_indices(cosines, threshold)
+    return len(rows) == len(predicted) and np.array_equal(predicted[rows], reference[columns])
+
+
 def match_entities(
     predicted: list[Entity],
     reference: list[Entity],
@@ -30,16 +56,9 @@ def match_entities(
     sets = {"CM": [], "FA": [], "ME": [], "EE": []}
     matched_pred, matched_ref = set(), set()
     if n_pred and n_ref:
-        # One dummy per prediction makes it possible to leave any entity unmatched.
-        # Losing one real match costs more than changing all real cosine distances.
-        unmatched_cost = 2 * min(n_pred, n_ref) + 1
-        costs = np.full((n_pred, n_ref + n_pred), unmatched_cost, dtype=float)
         cosines = np.clip(similarities, -1.0, 1.0)
-        costs[:, :n_ref] = np.where(cosines > threshold, 1 - cosines, np.inf)
-        rows, columns = linear_sum_assignment(costs)
+        rows, columns = _matched_indices(cosines, threshold)
         for i, j in zip(rows, columns):
-            if j >= n_ref:
-                continue
             matched_pred.add(i)
             matched_ref.add(j)
             pred, gt = predicted[i], reference[j]

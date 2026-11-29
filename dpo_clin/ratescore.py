@@ -60,14 +60,18 @@ class RaTEFeatures:
                     entities[i].append(Entity(text.strip(), label, assertion))
         return entities
 
-    def similarities(self, prediction: list[Entity], gt: list[Entity]) -> np.ndarray:
-        if not prediction or not gt:
-            return np.empty((len(prediction), len(gt)))
+    def embed(self, entities: list[Entity]) -> np.ndarray:
+        """Return normalized BioLORD vectors in the order of the input entities."""
         vectors, _ = self.process_embedding(
-            [(entity.text, entity.label) for entity in prediction + gt],
+            [(entity.text, entity.label) for entity in entities],
             self.embedding_tokenizer, self.embedding_model, self.device,
         )
         vectors = vectors.float().numpy()
         norms = np.linalg.norm(vectors, axis=1, keepdims=True)
-        normalized = vectors / np.maximum(norms, np.finfo(vectors.dtype).tiny)
-        return normalized[:len(prediction)] @ normalized[len(prediction):].T
+        return vectors / np.maximum(norms, np.finfo(vectors.dtype).tiny)
+
+    def similarities(self, prediction: list[Entity], gt: list[Entity]) -> np.ndarray:
+        if not prediction or not gt:
+            return np.empty((len(prediction), len(gt)))
+        vectors = self.embed(prediction + gt)
+        return vectors[:len(prediction)] @ vectors[len(prediction):].T

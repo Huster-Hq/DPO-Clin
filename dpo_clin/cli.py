@@ -37,7 +37,7 @@ def read_report_map(path: Path, *, allow_empty: bool) -> dict[str, str]:
     return reports
 
 
-def write_diagnosis(path: Path, document: dict) -> None:
+def write_json(path: Path, document: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as handle:
         pending = Path(handle.name)
@@ -76,9 +76,9 @@ def diagnose(args: argparse.Namespace) -> None:
             sets = match_entities(predicted, gt, features.similarities(predicted, gt), threshold)
             cases.append({"case_id": case_id, "prediction": predictions[case_id],
                           "gt": references[case_id], "ecd": sets})
-    write_diagnosis(args.output, {"settings": {"domain": "cxr", "threshold": threshold,
-                                              "ner_model": ner_model, "embedding_model": args.embedding_model},
-                                  "cases": cases})
+    write_json(args.output, {"settings": {"domain": "cxr", "threshold": threshold,
+                                         "ner_model": ner_model, "embedding_model": args.embedding_model},
+                             "cases": cases})
     print(f"Wrote ECD diagnostics for {len(cases)} cases to {args.output}")
 
 

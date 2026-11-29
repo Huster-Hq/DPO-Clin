@@ -1,6 +1,7 @@
 # DPO-Clin
 
 Implementation of the Entity-level Clinical Diagnostic (ECD) and ground-truth report rewriting for chest X-ray reports from [DPO-Clin §4.2](https://arxiv.org/abs/2608.08494).
+The package also implements the two-stage chest X-ray retrieval in §4.3.
 
 ## Install
 
@@ -53,3 +54,26 @@ dpo-clin-ecd rewrite \
 ```
 
 The prompt uses the full GT as the factual source, the prediction as the stylistic template, and the four ECD sets as editing guidance. Each JSONL line has the case ID, the original prediction, and `rewritten_gt` ($\overline{y}^{\mathrm{GT}}$). The local API config and the `outputs/` directory are ignored by Git. Use `--limit 1` for a single-case smoke test. Use `--resume` with the same input and configuration to continue after an API failure. Run one rewrite process per output file.
+
+## Retrieve a training image for a predicted report
+
+Install the retrieval dependencies and obtain the pretrained ResNet-50 checkpoint from [MedKLIP](https://github.com/MediaBrain-SJTU/MedKLIP/tree/main/checkpoints).
+
+```bash
+python -m pip install -e '.[ratescore,retrieval]'
+dpo-clin-retrieve \
+  --predictions path/to/test_result.json \
+  --query-annotation path/to/query_annotation.json \
+  --query-image-root path/to/query_images \
+  --train-annotation path/to/train_annotation.json \
+  --train-image-root path/to/train_images \
+  --medklip-checkpoint path/to/checkpoint_final.pth \
+  --output outputs/retrieval.json
+```
+
+Annotations use the R2GenGPT format. Each split contains a list of rows with `id`, `image_path`, and `report`. `image_path` can be one path or a list of paths. Relative paths are resolved under the corresponding image root. The query split defaults to `test`, and the candidate database is the training annotation's `train` split.
+
+1. The text stage compares the **predicted report** with each candidate training report using ECD. It retains candidates with at least one correct match and empty `FA`, `ME`, and `EE` sets. It excludes the query study when it is in the same database and excludes candidates that share a query image path.
+2. The image stage flattens MedKLIP's projected spatial grid and ranks the filtered images by cosine similarity. For studies with multiple views, the score is the highest cosine across pairs of query and candidate views. The output includes the selected view pair and the full image lists for both studies.
+
+Rows with an empty candidate pool have `text_candidate_count` equal to zero and null retrieval fields. The command runs without an API key. To construct M²DPO quadruplets, pass `--rewrites outputs/rewrites.jsonl` from §4.2. Matched rows then contain the query images, retrieved images, `rewritten_gt`, and `prediction`. Use `--limit` to select a smaller number of queries for verification.
