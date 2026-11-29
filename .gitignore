@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.env
+.env.*
+*.local.json
+.setup.log
+.model-download.log
+.model-cache/
+outputs/
+data/
+*.jsonl
