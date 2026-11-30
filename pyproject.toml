@@ -29,10 +29,20 @@ retrieval = [
     "torchvision>=0.21,<1",
     "Pillow>=9.5",
 ]
+training = [
+    "accelerate>=1.4,<2",
+    "peft>=0.15,<1",
+    "safetensors>=0.4,<1",
+    "torch>=2.6,<3",
+    "transformers>=4.51,<5",
+    "sentencepiece>=0.2,<1",
+    "Pillow>=9.5",
+]
 
 [project.scripts]
 dpo-clin-ecd = "dpo_clin.cli:main"
 dpo-clin-retrieve = "dpo_clin.retrieval:main"
+dpo-clin-train = "dpo_clin.training.train:main"
 
 [tool.setuptools.packages.find]
 include = ["dpo_clin*"]

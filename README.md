@@ -77,3 +77,31 @@ Annotations use the R2GenGPT format. Each split contains a list of rows with `id
 2. The image stage flattens MedKLIP's projected spatial grid and matches every query view to a distinct candidate image. It ranks studies by the maximum sum of the assigned cosine similarities. With two views on each side, this is the greater of the two possible one-to-one sums. Image order alone does not encode projection labels. A candidate with fewer images than the query is excluded from visual ranking.
 
 The result includes the selected candidate's `text_score`, `text_ecd_counts`, `matched_view_pairs` with their individual cosines, and `visual_similarity_sum`. `visual_similarity` reports the mean cosine across those pairs. The singular matched-image fields identify the highest-scoring pair in the assignment. Rows with no eligible study have null retrieval scores and an empty `matched_view_pairs` list. To construct M²DPO quadruplets, pass `--rewrites outputs/rewrites.jsonl` from §4.2. Matched rows then contain the query images, retrieved images, `rewritten_gt`, and `prediction`. Use `--limit` to select a smaller number of queries for verification.
+
+## Train with M²DPO
+
+```bash
+python -m pip install -e '.[training,ratescore,retrieval]'
+cp train.example.json train.local.json
+dpo-clin-train --config train.local.json
+```
+
+Fill in the local model paths and the training quadruplet JSON produced by `dpo-clin-retrieve --rewrites`. The R2GenGPT adapter loads a shallow Swin/Llama SFT checkpoint with projection and layer-norm weights. It defaults to Llama LoRA. `"trainable": "projection"` trains the visual projection and layer norm instead. The reference loads the same SFT weights and remains frozen. Use the dataset's training split for preference construction.
+
+The trainer adds the two DPO losses in equation (3), reversing the preference on the retrieved study. It records both directional losses, reference-adjusted margins, and the gradient norm in `metrics.jsonl`. Equal initial policy and reference log-probs give an initial loss near `2 * ln(2)`. Checkpoints preserve the trainable tensors, optimizer, scheduler, RNG, and active data round. Use `--stop-after N` to stop on a checkpoint boundary and `--resume outputs/m2dpo_run/checkpoints/step-000000NN` with the same config to continue. Launch DDP with `python -m accelerate.commands.launch --multi_gpu -m dpo_clin.training.train --config train.local.json`.
+
+To refresh from the current policy every 100 optimizer steps, set `refresh` in the training config to an object like this:
+
+```json
+{
+  "every_steps": 100,
+  "annotation": "/path/to/annotation.json",
+  "image_root": "/path/to/train_images",
+  "medklip_checkpoint": "/path/to/medklip.pth",
+  "openai_config": "openai.local.json",
+  "generation_batch_size": 2,
+  "data_device": "cuda:0"
+}
+```
+
+The main rank regenerates training reports, runs ECD, GT rewriting and retrieval, then publishes a new versioned dataset before training resumes. Set `limit` to refresh a smaller number of training studies during testing. `generation` accepts adapter-specific generation settings. Use `adapter` with a `module:factory` entry and `model` with the factory's arguments to add an MRG architecture. The factory takes `reference=True` or `False` and returns a `torch.nn.Module`. Its `forward(studies, report_pairs)` returns a `[study, 2]` tensor of report-only sequence log-probs, and `generate(studies, **settings)` returns one report per study.

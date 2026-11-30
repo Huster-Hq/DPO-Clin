@@ -1,0 +1,18 @@
+{
+  "data": "outputs/train_quadruplets.json",
+  "output_dir": "outputs/m2dpo_run",
+  "model": {
+    "vision_model": "microsoft/swin-base-patch4-window7-224",
+    "llama_model": "/path/to/Llama-2-7b-chat-hf",
+    "sft_checkpoint": "/path/to/r2gengpt_shallow_sft.pth",
+    "trainable": "lora"
+  },
+  "max_steps": 1000,
+  "batch_size": 1,
+  "accumulation_steps": 4,
+  "learning_rate": 0.00001,
+  "beta": 0.1,
+  "checkpoint_every": 100,
+  "mixed_precision": "bf16",
+  "refresh": null
+}
