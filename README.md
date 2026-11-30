@@ -123,7 +123,7 @@ dpo-clin-retrieve \
   --output outputs/train_quadruplets.json
 ```
 
-ECD returns correct matches (`CM`), false assertions (`FA`), missing entities (`ME`), and extra entities (`EE`). Retrieval defaults to a weighted text score **strictly greater than 0.9**, computed as `2*CM / (2*CM + 2*EE + ME + FA)` using the entity counts. Pass `--strict-text` for the paper's zero-error text filter. The visual stage ranks studies by the sum of their best one-to-one view assignment. Results include the paired views, their cosines, and the retrieved study's complete image list. The trainer uses quadruplets with a retrieved study and distinct reports.
+Retrieval uses a weighted text score cutoff of **0.9** by default. Use `--text-score-threshold` to change the cutoff or `--strict-text` to use the paper's zero-error text filter. Use the generated `outputs/train_quadruplets.json` to train.
 
 ### Launch training
 
@@ -139,7 +139,7 @@ CUDA_VISIBLE_DEVICES=0,1 python -m accelerate.commands.launch \
   -m dpo_clin.training.train --config train.local.json
 ```
 
-`metrics.jsonl` records both directional losses, preference margins, and gradient norms. With identical starting policy and reference scores, the first-step summed M²DPO loss is approximately `2 × ln(2) = 1.386294`. To resume, use the same config and GPU count with the latest checkpoint. Use `--stop-after N` to stop at a particular optimizer step while preserving the full learning-rate schedule.
+Use `--stop-after N` to pause at optimizer step `N`. To resume, use the same config and GPU count and pass the latest checkpoint to `--resume`.
 
 ```bash
 dpo-clin-train --config train.local.json \
