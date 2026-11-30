@@ -1,10 +1,24 @@
-# DPO-Clin
+# DPO-Clin: Linguistically-Aligned and Visually-Grounded Preference Optimization for Clinically-Augmented Medical Report Generation (ECCV 2026)
 
-**Linguistically-Aligned and Visually-Grounded Preference Optimization for Clinically-Augmented Medical Report Generation** · ECCV 2026
+<div align="center">
 
-[Qiang Hu](https://huster-hq.github.io/) · Yuxuan Luo · Yingjie Guo · Hao Wang · Qimei Wang · [Qiang Li](https://faculty.hust.edu.cn/liqiang15/zh_CN/index.htm) · [Zhiwei Wang](https://andysis.github.io/)
+[**📖 Paper**](https://arxiv.org/abs/2608.08494)
 
-[Paper](https://arxiv.org/abs/2608.08494) · [Data](#1-prepare-the-data) · [Checkpoints](#2-prepare-the-checkpoints) · [Installation](#3-install-the-environment) · [Training](#4-train-with-m2dpo)
+[Qiang Hu](https://huster-hq.github.io/)<sup>1,†</sup> ·
+Yuxuan Luo<sup>1,†</sup> ·
+Yingjie Guo<sup>1</sup> ·
+Hao Wang<sup>1</sup> ·
+Qimei Wang<sup>1</sup> ·
+[Qiang Li](https://faculty.hust.edu.cn/liqiang15/zh_CN/index.htm)<sup>1</sup> ·
+[Zhiwei Wang](https://andysis.github.io/)<sup>1,✉</sup>
+
+<sup>1</sup> Huazhong University of Science and Technology
+
+<sup>†</sup> Equal contribution &emsp; <sup>✉</sup> Corresponding author
+
+</div>
+
+[Data](#1-prepare-the-data) · [Checkpoints](#2-prepare-the-checkpoints) · [Installation](#3-install-the-environment) · [Training](#4-train-with-m2dpo)
 
 This release implements the chest X-ray workflow for explicit clinical errors in DPO-Clin. Entity-level Clinical Diagnostic (ECD) guides ground-truth report rewriting. Two-stage retrieval finds a training study that supports the model prediction. M²DPO then reverses the report preference when the image context changes. Training supports both fixed quadruplets and periodic preference-data refresh from the current policy.
 
