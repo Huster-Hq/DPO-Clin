@@ -2,7 +2,7 @@
 
 **Linguistically-Aligned and Visually-Grounded Preference Optimization for Clinically-Augmented Medical Report Generation** · ECCV 2026
 
-Qiang Hu · Yuxuan Luo · Yingjie Guo · Hao Wang · Qimei Wang · Qiang Li · Zhiwei Wang
+[Qiang Hu](https://huster-hq.github.io/) · Yuxuan Luo · Yingjie Guo · Hao Wang · Qimei Wang · [Qiang Li](https://faculty.hust.edu.cn/liqiang15/zh_CN/index.htm) · [Zhiwei Wang](https://andysis.github.io/)
 
 [Paper](https://arxiv.org/abs/2608.08494) · [Data](#1-prepare-the-data) · [Checkpoints](#2-prepare-the-checkpoints) · [Installation](#3-install-the-environment) · [Training](#4-train-with-m2dpo)
 
