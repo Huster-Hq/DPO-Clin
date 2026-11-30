@@ -20,7 +20,13 @@ Qimei Wang<sup>1</sup> ·
 
 [Data](#1-prepare-the-data) · [Checkpoints](#2-prepare-the-checkpoints) · [Installation](#3-install-the-environment) · [Training](#4-train-with-m2dpo)
 
-This release implements the chest X-ray workflow for explicit clinical errors in DPO-Clin. Entity-level Clinical Diagnostic (ECD) guides ground-truth report rewriting. Two-stage retrieval finds a training study that supports the model prediction. M²DPO then reverses the report preference when the image context changes. Training supports both fixed quadruplets and periodic preference-data refresh from the current policy.
+**DPO-Clin** is a clinical-oriented post-training framework for medical report generation (MRG) that combines linguistically aligned preference report pairs with a visually grounded variant of Direct Preference Optimization (DPO). It encourages MRG models to prioritize clinically relevant information over superficial linguistic preferences, thereby improving the clinical accuracy and quality of generated reports.
+
+DPO-Clin introduces two key designs:
+
+- **Entity-level Clinical Diagnostic (ECD):** An entity-level diagnostic mechanism that identifies explicit clinical errors in model-generated reports, enabling more reliable construction of linguistically aligned preference report pairs.
+
+- **Multimodal DPO (M²DPO):** A visually grounded preference optimization objective that explicitly reverses report preferences under different visual contexts, encouraging models to establish preferences based on visual-clinical consistency rather than linguistic shortcuts.
 
 ## 1. Prepare the data
 
