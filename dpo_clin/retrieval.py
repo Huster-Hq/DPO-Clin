@@ -10,6 +10,7 @@ from pathlib import Path
 import sys
 
 import numpy as np
+from scipy.optimize import linear_sum_assignment
 
 from .cli import positive_int, read_report_map, write_json
 from .matching import Entity, MatchCounts, count_matches
@@ -175,27 +176,40 @@ class ECDIndex:
 
 
 @dataclass(frozen=True)
-class VisualMatch:
-    candidate: TextMatch
+class ViewMatch:
     query_image: Path
     candidate_image: Path
     similarity: float
 
 
+@dataclass(frozen=True)
+class VisualMatch:
+    candidate: TextMatch
+    views: tuple[ViewMatch, ...]
+    score_sum: float
+
+
 def rank_images(query: Study, pool: list[TextMatch], visual: MedKLIPSpatialEncoder,
                 batch_size: int) -> VisualMatch | None:
     query_vectors = visual.encode(list(query.images))
-    candidates = [(candidate, path) for candidate in pool for path in candidate.study.images]
     best = None
-    for start in range(0, len(candidates), batch_size):
-        batch = candidates[start:start + batch_size]
-        vectors = visual.encode([path for _, path in batch])
-        scores = np.clip(query_vectors @ vectors.T, -1.0, 1.0)
-        candidate_column, query_row = np.unravel_index(scores.T.argmax(), scores.T.shape)
-        score = float(scores[query_row, candidate_column])
-        if best is None or score > best.similarity:
-            candidate, path = batch[candidate_column]
-            best = VisualMatch(candidate, query.images[query_row], path, score)
+    for start in range(0, len(pool), batch_size):
+        batch = pool[start:start + batch_size]
+        vectors = visual.encode([path for candidate in batch for path in candidate.study.images])
+        batch_scores = np.clip(query_vectors @ vectors.T, -1.0, 1.0)
+        offset = 0
+        for candidate in batch:
+            width = len(candidate.study.images)
+            scores = batch_scores[:, offset:offset + width]
+            offset += width
+            rows, columns = linear_sum_assignment(scores, maximize=True)
+            if len(rows) != len(query.images):
+                continue
+            score_sum = float(scores[rows, columns].sum(dtype=np.float64))
+            if best is None or score_sum > best.score_sum:
+                views = tuple(ViewMatch(query.images[i], candidate.study.images[j], float(scores[i, j]))
+                              for i, j in zip(rows, columns, strict=True))
+                best = VisualMatch(candidate, views, score_sum)
     return best
 
 
@@ -231,33 +245,42 @@ def retrieve(args: argparse.Namespace) -> None:
         pool = [candidate for candidate in candidates(index.query_signatures[prediction])
                 if not (shared_dataset and candidate.study.case_id == case_id)
                 and query_images.isdisjoint(candidate.study.images)]
+        # A candidate can contribute only if every query view can be assigned to a distinct image.
+        visual_pool = [candidate for candidate in pool if len(candidate.study.images) >= len(query.images)]
         match = None
-        if pool:
+        if visual_pool:
             if visual is None:
                 visual = MedKLIPSpatialEncoder(args.medklip_checkpoint, args.device, args.image_batch_size)
-            match = rank_images(query, pool, visual, args.image_batch_size)
+            match = rank_images(query, visual_pool, visual, args.image_batch_size)
         study = match.candidate.study if match else None
         counts = match.candidate.counts if match else None
+        best_view = max(match.views, key=lambda view: view.similarity) if match else None
         rows.append({
             "case_id": case_id,
             "query_image_paths": [str(path) for path in query.images],
             "prediction": prediction,
             "rewritten_gt": rewrites.get(case_id),
             "text_candidate_count": len(pool),
+            "visual_candidate_count": len(visual_pool),
             "text_score": counts.score if counts else None,
             "text_ecd_counts": {"CM": counts.cm, "FA": counts.fa, "ME": counts.me, "EE": counts.ee} if counts else None,
             "retrieved_case_id": study.case_id if study else None,
             "retrieved_image_paths": [str(path) for path in study.images] if study else None,
-            "matched_query_image_path": str(match.query_image) if match else None,
-            "matched_retrieved_image_path": str(match.candidate_image) if match else None,
-            "visual_similarity": match.similarity if match else None,
+            "matched_query_image_path": str(best_view.query_image) if best_view else None,
+            "matched_retrieved_image_path": str(best_view.candidate_image) if best_view else None,
+            "matched_view_pairs": [{"query_image_path": str(view.query_image),
+                                    "retrieved_image_path": str(view.candidate_image),
+                                    "cosine_similarity": view.similarity} for view in match.views] if match else [],
+            "visual_similarity_sum": match.score_sum if match else None,
+            "visual_similarity": match.score_sum / len(match.views) if match else None,
         })
     write_json(args.output, {
         "settings": {"threshold": args.threshold, "ner_model": args.ner_model,
                      "embedding_model": args.embedding_model, "medklip_checkpoint": str(args.medklip_checkpoint),
                      "query_split": args.query_split, "train_split": "train", "train_studies": len(training),
                      "text_filter": "strict" if args.strict_text else "weighted",
-                     "text_score_threshold": None if args.strict_text else args.text_score_threshold},
+                     "text_score_threshold": None if args.strict_text else args.text_score_threshold,
+                     "visual_ranking": "one_to_one_cosine_sum"},
         "cases": rows,
     })
     count = sum(row["retrieved_case_id"] is not None for row in rows)

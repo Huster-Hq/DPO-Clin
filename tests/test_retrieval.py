@@ -41,7 +41,8 @@ class RetrievalTests(unittest.TestCase):
         class VisualFeatures:
             def encode(self, paths):
                 vectors = {"anchor.png": [1, 0], "anchor-side.png": [0, 1],
-                           "weaker.png": [0.8, 0.6], "matched.png": [0.1, np.sqrt(0.99)], "near.png": [0, 1]}
+                           "weaker.png": [0.8, 0.6], "matched.png": [0.1, np.sqrt(0.99)],
+                           "near.png": [0, 1], "poor.png": [-1, 0]}
                 seen_images.extend(path.name for path in paths)
                 return np.array([vectors[path.name] for path in paths])
 
@@ -55,9 +56,9 @@ class RetrievalTests(unittest.TestCase):
                     {"id": "query", "image_path": "same-study.png", "report": "concordant"},
                     {"id": "duplicate", "image_path": "anchor.png", "report": "concordant"},
                     {"id": "contradiction", "image_path": "never-score.png", "report": "contradicts"},
-                    {"id": "weaker", "image_path": "weaker.png", "report": "concordant"},
-                    {"id": "winner", "image_path": ["weaker.png", "matched.png"], "report": "concordant"},
-                    {"id": "near", "image_path": "near.png", "report": "near"},
+                    {"id": "incomplete", "image_path": "never-score.png", "report": "concordant"},
+                    {"id": "winner", "image_path": ["matched.png", "weaker.png"], "report": "concordant"},
+                    {"id": "near", "image_path": ["near.png", "poor.png"], "report": "near"},
                 ],
                 "test": [
                     {"id": "query", "image_path": ["anchor.png", "anchor-side.png"]},
@@ -87,13 +88,18 @@ class RetrievalTests(unittest.TestCase):
         self.assertEqual(strict_found["text_candidate_count"], 2)
         self.assertEqual(strict_found["retrieved_case_id"], "winner")
         self.assertEqual(found["text_candidate_count"], 3)
-        self.assertEqual(found["retrieved_case_id"], "near")
+        self.assertEqual(found["visual_candidate_count"], 2)
+        self.assertEqual(found["retrieved_case_id"], "winner")
         self.assertEqual(Path(found["matched_query_image_path"]).name, "anchor-side.png")
-        self.assertEqual(Path(found["matched_retrieved_image_path"]).name, "near.png")
-        self.assertEqual(found["visual_similarity"], 1.0)
-        self.assertEqual(found["text_score"], 10 / 11)
-        self.assertEqual(found["text_ecd_counts"], {"CM": 5, "FA": 0, "ME": 1, "EE": 0})
+        self.assertEqual(Path(found["matched_retrieved_image_path"]).name, "matched.png")
+        pairs = found["matched_view_pairs"]
+        self.assertEqual([(Path(pair["query_image_path"]).name, Path(pair["retrieved_image_path"]).name)
+                          for pair in pairs], [("anchor.png", "weaker.png"), ("anchor-side.png", "matched.png")])
+        self.assertAlmostEqual(found["visual_similarity_sum"], 0.8 + np.sqrt(0.99))
+        self.assertAlmostEqual(found["visual_similarity"], found["visual_similarity_sum"] / 2)
+        self.assertEqual(found["text_score"], 1.0)
+        self.assertEqual(found["text_ecd_counts"], {"CM": 5, "FA": 0, "ME": 0, "EE": 0})
         self.assertEqual(found["rewritten_gt"], "GT")
         self.assertEqual(missing["text_candidate_count"], 0)
         self.assertIsNone(missing["retrieved_case_id"])
-        self.assertEqual(set(seen_images), {"anchor.png", "anchor-side.png", "weaker.png", "matched.png", "near.png"})
+        self.assertEqual(set(seen_images), {"anchor.png", "anchor-side.png", "weaker.png", "matched.png", "near.png", "poor.png"})
