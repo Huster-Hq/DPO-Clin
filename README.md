@@ -169,11 +169,13 @@ To integrate another report-generation architecture, set `adapter` to a `module:
 ## Citation
 
 ```bibtex
-@article{hu2026dpoclin,
-  title = {Linguistically-Aligned and Visually-Grounded Preference Optimization for Clinically-Augmented Medical Report Generation},
-  author = {Hu, Qiang and Luo, Yuxuan and Guo, Yingjie and Wang, Hao and Wang, Qimei and Li, Qiang and Wang, Zhiwei},
-  journal = {arXiv preprint arXiv:2608.08494},
-  year = {2026}
+@inproceedings{hu2026linguistically,
+  title={Linguistically-Aligned and Visually-Grounded Preference Optimization for Clinically-Augmented Medical Report Generation},
+  author={Hu, Qiang and Luo, Yuxuan and Guo, Yingjie and Wang, Hao and Wang, Qimei and Li, Qiang and Wang, Zhiwei},
+  booktitle={European Conference on Computer Vision},
+  pages={187--204},
+  year={2026},
+  organization={Springer}
 }
 ```
 
