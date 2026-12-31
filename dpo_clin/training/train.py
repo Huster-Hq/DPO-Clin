@@ -4,7 +4,6 @@ import argparse
 from dataclasses import asdict, dataclass
 from datetime import timedelta
 import hashlib
-from importlib import import_module
 import json
 import math
 import os
@@ -19,8 +18,9 @@ import torch
 from transformers import get_linear_schedule_with_warmup
 
 from ..cli import write_json
-from .data import DistributedBatches, preference_inputs, read_preferences
-from .loss import m2dpo_terms
+from . import DEFAULT_ADAPTER, adapter_factory
+from .data import DistributedBatches, joint_inputs, read_preference_data
+from .loss import joint_m2dpo_loss, m2dpo_terms
 from .refresh import RefreshConfig, build_round
 
 
@@ -30,7 +30,7 @@ class TrainConfig:
     output_dir: str
     model: dict
     max_steps: int
-    adapter: str = "dpo_clin.training.r2gengpt:R2GenGPTAdapter"
+    adapter: str = DEFAULT_ADAPTER
     batch_size: int = 1
     accumulation_steps: int = 1
     learning_rate: float = 1e-5
@@ -178,14 +178,11 @@ def train(config: TrainConfig, *, resume: Path | None = None, stop_after: int | 
     state["data_sha256"] = digest
     if end_step <= state["step"]:
         raise ValueError("The requested stopping step must exceed the saved optimizer step.")
-    dataset = read_preferences(dataset_path)
+    dataset, entropy_threshold = read_preference_data(dataset_path)
     if resume:
         run_on_main(accelerator, initialize)
 
-    module, sep, name = config.adapter.partition(":")
-    if not sep or not module or not name:
-        raise ValueError("adapter must have the form package.module:factory.")
-    factory = getattr(import_module(module), name)
+    factory = adapter_factory(config.adapter)
     policy = factory(reference=False, **config.model)
     reference = factory(reference=True, **config.model).requires_grad_(False).eval().to(accelerator.device)
     params = [param for param in policy.parameters() if param.requires_grad]
@@ -206,7 +203,7 @@ def train(config: TrainConfig, *, resume: Path | None = None, stop_after: int | 
                                   accelerator.num_processes, config.seed + state["round_start"])
 
     sampler = batches()
-    pending_metrics = torch.zeros(5, device=accelerator.device)
+    pending_metrics = torch.zeros(8, device=accelerator.device)
     policy.train()
     while state["step"] < end_step:
         step = state["step"]
@@ -216,29 +213,36 @@ def train(config: TrainConfig, *, resume: Path | None = None, stop_after: int | 
             if not checkpoint.is_dir():
                 save_checkpoint(accelerator, checkpoint_dir, state)
             accelerator.print(f"Refreshing preference data from optimizer step {step}", flush=True)
+            risk_options = {}
+            if entropy_threshold is not None:
+                risk_options = {"reference": reference, "entropy_threshold": entropy_threshold}
             path = run_on_main(accelerator, lambda: str(build_round(
-                accelerator.unwrap_model(policy), accelerator, refresh, root / "rounds", step,
+                accelerator.unwrap_model(policy), accelerator, refresh, root / "rounds", step, **risk_options,
             )))
-            dataset = read_preferences(Path(path))
+            dataset, refreshed_threshold = read_preference_data(Path(path))
+            if refreshed_threshold != entropy_threshold:
+                raise ValueError("Refresh changed the latent risk mode or entropy threshold.")
             state.update(data=path, data_sha256=data_digest(Path(path)), round_start=step, microbatch=0)
             sampler = batches()
             accelerator.print(f"Refreshed round {step}: examples={len(dataset)}", flush=True)
 
         batch = sampler.at(state["microbatch"])
-        images, reports = preference_inputs(batch)
+        images, reports, mask = joint_inputs(batch)
         with accelerator.accumulate(policy):
             with torch.no_grad(), accelerator.autocast():
-                reference_scores = reference(images, reports).reshape(2, len(batch), 2)
-            policy_scores = policy(images, reports).reshape(2, len(batch), 2)
+                reference_scores = reference(images, reports).reshape(2, -1, 2)
+            policy_scores = policy(images, reports).reshape(2, -1, 2)
             terms, margins = m2dpo_terms(policy_scores, reference_scores, config.beta)
-            direction = terms.mean(dim=1)
-            loss = direction.sum()
+            loss, branches, direction = joint_m2dpo_loss(terms, mask)
             finite = accelerator.reduce(torch.isfinite(loss).int(), reduction="sum")
             if int(finite.item()) != accelerator.num_processes:
                 raise FloatingPointError("Nonfinite M²DPO loss.")
             accelerator.backward(loss)
-            pending_metrics += torch.cat((direction.detach(), margins.detach().mean(dim=1),
-                                          (margins.detach() > 0).float().mean().reshape(1)))
+            pending_metrics[:2] += direction.detach()
+            pending_metrics[2:4] += branches.detach()
+            pending_metrics[4:6] += margins.detach().sum(dim=1)
+            pending_metrics[6] += (margins.detach() > 0).sum()
+            pending_metrics[7] += margins.shape[1]
             if accelerator.sync_gradients:
                 norm = accelerator.clip_grad_norm_(params, config.max_grad_norm)
                 if not torch.isfinite(norm).item():
@@ -251,13 +255,15 @@ def train(config: TrainConfig, *, resume: Path | None = None, stop_after: int | 
             continue
         state["step"] += 1
         step = state["step"]
-        original, retrieved, orig_margin, ret_margin, accuracy = accelerator.reduce(
+        original, retrieved, explicit, latent, orig_margin, ret_margin, correct, active = accelerator.reduce(
             pending_metrics / config.accumulation_steps, reduction="mean",
         ).tolist()
         pending_metrics.zero_()
         metrics = dict(step=step, round_start=state["round_start"], loss=original + retrieved,
+                       explicit_loss=explicit, latent_loss=latent,
                        original_loss=original, retrieved_loss=retrieved, grad_norm=norm.item(),
-                       original_margin=orig_margin, retrieved_margin=ret_margin, preference_accuracy=accuracy)
+                       original_margin=orig_margin / active, retrieved_margin=ret_margin / active,
+                       preference_accuracy=correct / (2 * active))
         if accelerator.is_main_process:
             with metrics_path.open("a", encoding="utf-8") as log:
                 log.write(json.dumps(metrics, allow_nan=False) + "\n")

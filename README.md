@@ -28,6 +28,8 @@ DPO-Clin introduces two key designs:
 
 - **Multimodal DPO (M²DPO):** A visually grounded preference optimization objective that explicitly reverses report preferences under different visual contexts, encouraging models to establish preferences based on visual-clinical consistency rather than linguistic shortcuts.
 
+The R2GenGPT training pipeline combines explicit error correction with latent risk mitigation. The latter uses the frozen SFT model to identify uncertain correct entities, verifies counterfactual edits with RadGraph, and retrieves a supporting study for each verified report.
+
 ## 1. Prepare the data
 
 | Dataset | Download |
@@ -45,6 +47,7 @@ Use the R2GenGPT annotation format. Each split is a list of study records with `
 | **Llama 2 and Swin** | Use the backbones from the SFT run. The R2GenGPT defaults are [Llama-2-7b-chat-hf](https://huggingface.co/meta-llama/Llama-2-7b-chat-hf) and [Swin Base 224](https://huggingface.co/microsoft/swin-base-patch4-window7-224). Request access to Llama 2 on its model page. Set `model.llama_model` and `model.vision_model` to the model IDs or local snapshot directories. |
 | **ECD encoders** | The CLI loads [RaTE-NER DeBERTa](https://huggingface.co/Angelakeke/RaTE-NER-Deberta) and [BioLORD-2023-C](https://huggingface.co/FremyCompany/BioLORD-2023-C) by default. The ECD and retrieval commands accept local snapshots via `--ner-model` and `--embedding-model`. |
 | **MedKLIP** | Download the pretrained ResNet-50 checkpoint from [the official MedKLIP repository](https://github.com/MediaBrain-SJTU/MedKLIP/tree/main/checkpoints). Pass the `.pth` path to `--medklip-checkpoint`. |
+| **RadGraph** | The [Stanford RadGraph package](https://github.com/Stanford-AIMI/radgraph) downloads the [original RadGraph checkpoint](https://huggingface.co/StanfordAIMI/RRG_scorers/blob/main/radgraph.tar.gz) and PubMedBERT tokenizer on first use. For a local cache, pass the parent of the extracted `radgraph/` directory to `--radgraph-cache`. |
 
 The R2GenGPT adapter loads the shallow SFT weights into the starting policy and the frozen reference. For MIMIC-CXR, set `model.max_length` to match the SFT recipe you used. [R2GenGPT shallow evaluation script](https://github.com/wang-zhanyu/R2GenGPT/blob/main/scripts/4-2.shallow_test.sh)
 
@@ -59,7 +62,7 @@ python3.10 -m venv .venv
 source .venv/bin/activate
 python -m pip install torch==2.6.0 torchvision==0.21.0 \
   --index-url https://download.pytorch.org/whl/cu124
-python -m pip install -e '.[training,ratescore,retrieval]'
+python -m pip install -e '.[training,ratescore,retrieval,latent]'
 ```
 
 Copy the two configuration templates. Fill in the model paths in `train.local.json`, and set `base_url`, `api_key`, and `model` in `openai.local.json`. Use the API prefix, such as `https://api.openai.com/v1`. The rewrite stage sends the prediction, reference report, and ECD annotations to the configured Chat Completions endpoint. Use an endpoint authorized for the dataset you are processing.
@@ -119,7 +122,7 @@ write_json(Path("outputs/train_refs.json"), references)
 PY
 ```
 
-### Build training quadruplets
+### Diagnose predictions and rewrite the references
 
 ```bash
 dpo-clin-ecd diagnose \
@@ -132,10 +135,32 @@ dpo-clin-ecd rewrite \
   --config openai.local.json \
   --output outputs/train_rewrites.jsonl \
   --resume
+```
 
+### Construct latent risk preferences
+
+Use the same SFT checkpoint and training split as above. The frozen reference scores the original prediction under the study's images. A correctly matched entity is eligible when its maximum token entropy exceeds `0.5` nats. Set `--entropy-threshold` to change this threshold.
+
+```bash
+dpo-clin-counterfactual \
+  --config train.local.json \
+  --diagnosis outputs/train_ecd.json \
+  --rewrites outputs/train_rewrites.jsonl \
+  --annotation "$TRAIN_ANNOTATION" --image-root "$TRAIN_IMAGES" \
+  --output outputs/train_counterfactuals.json
+```
+
+This implementation builds the candidate vocabulary from GT entities in the supplied training diagnostics, grouped by RaTE-NER type across assertion states. It ranks complete entity token sequences by their conditional log probabilities given the image and preceding prediction tokens. The second-ranked entity replaces the corresponding mention in the rewritten GT. Each edit must map to a RadGraph node and, when other entities occur in the sentence, share a valid relation with another node. Unaligned, unchanged, or rejected substitutions disable the latent term for that case.
+
+### Retrieve supporting studies
+
+Both branches use the same training index. The original prediction and the verified counterfactual each get a separate text search and MedKLIP ranking.
+
+```bash
 dpo-clin-retrieve \
   --predictions outputs/train_predictions.json \
   --rewrites outputs/train_rewrites.jsonl \
+  --counterfactuals outputs/train_counterfactuals.json \
   --query-annotation "$TRAIN_ANNOTATION" --query-split train \
   --query-image-root "$TRAIN_IMAGES" \
   --train-annotation "$TRAIN_ANNOTATION" --train-image-root "$TRAIN_IMAGES" \
@@ -145,9 +170,13 @@ dpo-clin-retrieve \
 
 Retrieval uses a weighted text score cutoff of **0.9** by default. Use `--text-score-threshold` to change the cutoff or `--strict-text` to use the paper's zero-error text filter. Use the generated `outputs/train_quadruplets.json` to train.
 
+For explicit-only training, skip counterfactual construction and omit `--counterfactuals`. New rewrite files carry the original ECD counts used for masking. Regenerate older explicit-only manifests to enable this check.
+
 ### Launch training
 
 Set `data` in `train.local.json` to the quadruplet JSON. `batch_size` is per GPU. `max_steps`, `checkpoint_every`, and the refresh interval count optimizer updates. The default trains Llama LoRA adapters. Set `model.trainable` to `projection` to train the visual projection and layer norm instead.
+
+The trainer applies [Eq. (5)](https://arxiv.org/html/2608.08494v2#S4.SS5) per study. The explicit term requires a factual error against the original GT. The latent term requires a verified counterfactual. Each term also needs its own retrieved study. Cases with neither term are skipped. The trainer adds enabled terms within each case and averages over the batch.
 
 ```bash
 # One GPU
@@ -182,9 +211,9 @@ To regenerate preferences every 100 optimizer steps, set `refresh` in `train.loc
 }
 ```
 
-At each refresh boundary, the main rank generates training reports from the current policy and reruns ECD, GT rewriting, and retrieval. The trainer switches all ranks to the new dataset together and retains the optimizer, scheduler, and frozen reference. Use `refresh.limit` to try a small refresh set first. For fixed-data training, keep `refresh` set to `null`.
+At each refresh boundary, the main rank generates reports from the current policy and reruns ECD, GT rewriting, and retrieval. Joint runs also rebuild counterfactuals with the frozen SFT reference and the original entropy threshold. Use `refresh.strict_text: true` for strict retrieval and `refresh.limit` to try a small refresh set. For fixed-data training, keep `refresh` set to `null`.
 
-To integrate another report-generation architecture, set `adapter` to a `module:factory` path and put the factory arguments in `model`. The factory receives `reference=True` or `False`. Its module exposes `forward(studies, report_pairs)` for report-only sequence log-probabilities and `generate(studies, **settings)` for refresh.
+To integrate another report-generation architecture, set `adapter` to a `module:factory` path and put the factory arguments in `model`. The factory receives `reference=True` or `False`. Its module exposes `forward(studies, report_pairs)` for report-only sequence log-probabilities and `generate(studies, **settings)` for refresh. For counterfactual construction, implement `entity_scorer(vocabulary)` on the frozen adapter following the [R2GenGPT scorer](dpo_clin/training/uncertainty.py).
 
 ## Citation
 

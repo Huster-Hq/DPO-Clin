@@ -1,6 +1,7 @@
 """Threshold-constrained entity matching from DPO-Clin §4.2."""
 
 from dataclasses import asdict, dataclass
+import re
 from typing import Literal
 
 import numpy as np
@@ -14,7 +15,24 @@ class Entity:
     assertion: Literal["Present", "Absent"]
 
 
-def _matched_indices(cosines: np.ndarray, threshold: float) -> tuple[np.ndarray, np.ndarray]:
+def entity_spans(report: str, texts: list[str]) -> list[tuple[int, int] | None]:
+    """Recover RaTE-NER mentions in extraction order, including repeated words."""
+    spans = []
+    cursor = 0
+    for text in texts:
+        # Decoding can insert spaces around punctuation, e.g. "left - sided".
+        parts = re.findall(r"\w+|[^\w\s]", text)
+        pattern = r"\s*".join(map(re.escape, parts))
+        match = re.compile(r"(?<!\w)" + pattern + r"(?!\w)", re.IGNORECASE).search(report, cursor)
+        if parts and match:
+            spans.append(match.span())
+            cursor = match.end()
+        else:
+            spans.append(None)
+    return spans
+
+
+def matched_indices(cosines: np.ndarray, threshold: float) -> tuple[np.ndarray, np.ndarray]:
     n_pred, n_ref = cosines.shape
     # One dummy per prediction makes it possible to leave any entity unmatched.
     # Losing one real match costs more than changing all real cosine distances.
@@ -45,7 +63,7 @@ def count_matches(
 ) -> MatchCounts:
     """Count the four ECD sets using the same assignment as the full diagnosis."""
     cosines = np.clip(similarities, -1.0, 1.0)
-    rows, columns = _matched_indices(cosines, threshold)
+    rows, columns = matched_indices(cosines, threshold)
     cm = int(np.count_nonzero(predicted[rows] == reference[columns]))
     return MatchCounts(cm=cm, fa=len(rows) - cm, me=len(reference) - len(rows), ee=len(predicted) - len(rows))
 
@@ -55,6 +73,8 @@ def match_entities(
     reference: list[Entity],
     similarities: np.ndarray,
     threshold: float,
+    *,
+    prediction_text: str | None = None,
 ) -> dict[str, list[dict]]:
     """Maximize admissible match count, then minimize total cosine distance."""
     n_pred, n_ref = len(predicted), len(reference)
@@ -67,7 +87,9 @@ def match_entities(
     matched_pred, matched_ref = set(), set()
     if n_pred and n_ref:
         cosines = np.clip(similarities, -1.0, 1.0)
-        rows, columns = _matched_indices(cosines, threshold)
+        rows, columns = matched_indices(cosines, threshold)
+        if prediction_text is not None:
+            spans = entity_spans(prediction_text, [entity.text for entity in predicted])
         for i, j in zip(rows, columns):
             matched_pred.add(i)
             matched_ref.add(j)
@@ -75,6 +97,8 @@ def match_entities(
             category = "CM" if pred.assertion == gt.assertion else "FA"
             sets[category].append({"prediction": asdict(pred), "gt": asdict(gt),
                                    "cosine_similarity": float(cosines[i, j])})
+            if category == "CM" and prediction_text is not None:
+                sets[category][-1]["prediction_span"] = spans[i]
 
     sets["ME"] = [asdict(entity) for j, entity in enumerate(reference) if j not in matched_ref]
     sets["EE"] = [asdict(entity) for i, entity in enumerate(predicted) if i not in matched_pred]

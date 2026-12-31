@@ -8,8 +8,8 @@ from unittest.mock import patch
 import torch
 from torch import nn
 
-from dpo_clin.training.data import Preference, preference_inputs
-from dpo_clin.training.loss import completion_logprobs, m2dpo_terms
+from dpo_clin.training.data import Preference, joint_inputs, preference_inputs, read_preference_data
+from dpo_clin.training.loss import completion_logprobs, joint_m2dpo_loss, m2dpo_terms
 from dpo_clin.training.refresh import RefreshConfig, build_round
 from dpo_clin.training.train import TrainConfig, train
 
@@ -29,6 +29,71 @@ class ToyAdapter(nn.Module):
 
 
 class TrainingTests(unittest.TestCase):
+    def test_joint_loss_adds_per_case_before_averaging_and_masks_gradients(self):
+        mask = torch.tensor([[True, True], [False, True], [True, False], [False, False]])
+        dense = torch.arange(16.0).reshape(4, 2, 2).requires_grad_()
+        total, branches, directions = joint_m2dpo_loss(dense[mask].T, mask)
+        expected = dense.detach() * mask[..., None]
+        torch.testing.assert_close(total, expected.sum() / len(mask))
+        torch.testing.assert_close(branches, expected.sum((0, 2)) / len(mask))
+        torch.testing.assert_close(directions, expected.sum((0, 1)) / len(mask))
+        total.backward()
+        torch.testing.assert_close(dense.grad, mask[..., None].expand_as(dense).float() / len(mask))
+
+    def test_source_errors_and_verified_retrieval_control_independent_terms(self):
+        correct = dict(CM=1, EE=0, ME=0, FA=0)
+        error = dict(correct, FA=1)
+        latent = dict(verified=True, report="risk", retrieved_case_id="L", retrieved_image_paths=["L"])
+        row = dict(query_image_paths=["X"], prediction="different wording", rewritten_gt="GT",
+                   retrieved_case_id="E", retrieved_image_paths=["E"], text_ecd_counts=correct,
+                   source_ecd_counts=error, latent=latent)
+        cases = [
+            dict(row, case_id="both"),
+            dict(row, case_id="no-source-error", source_ecd_counts=correct),
+            dict(row, case_id="empty-pool", text_candidate_count=0),
+            dict(row, case_id="graph-rejected", latent=dict(latent, verified=False)),
+            dict(row, case_id="no-latent-image", latent=dict(latent, retrieved_case_id=None)),
+            dict(row, case_id="both-off", retrieved_case_id=None, latent=dict(verified=False)),
+        ]
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "joint.json"
+            path.write_text(json.dumps({"cases": cases}))
+            dataset, threshold = read_preference_data(path)
+            self.assertEqual(threshold, 0.5)
+            images, reports, mask = joint_inputs(dataset)
+            self.assertEqual(mask.tolist(), [[True, True], [False, True], [False, True],
+                                             [True, False], [True, False]])
+            self.assertEqual(images[6:], [("E",), ("L",), ("L",), ("L",), ("E",), ("E",)])
+            self.assertEqual(reports[:2], [("GT", "different wording"), ("GT", "risk")])
+            self.assertEqual(reports[6:8], [("different wording", "GT"), ("risk", "GT")])
+            del cases[0]["source_ecd_counts"]
+            path.write_text(json.dumps({"cases": cases}))
+            with self.assertRaisesRegex(ValueError, "source_ecd_counts"):
+                read_preference_data(path)
+
+    def test_joint_training_refresh_keeps_reference_and_branch_scale(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            initial = root / "joint.json"
+            row = dict(case_id="anchor", query_image_paths=["left"], rewritten_gt="left",
+                       prediction="right", retrieved_case_id="B", retrieved_image_paths=["right"],
+                       source_ecd_counts=dict(CM=1, EE=0, ME=1, FA=0),
+                       latent=dict(verified=True, report="other", retrieved_case_id="C", retrieved_image_paths=["other"]))
+            initial.write_text(json.dumps({"settings": {"latent_risk": {"entropy_threshold": 0.7}}, "cases": [row]}))
+            config = TrainConfig(data=str(initial), output_dir=str(root / "run"), model={}, max_steps=2,
+                                 adapter=f"{__name__}:ToyAdapter", mixed_precision="no", checkpoint_every=1,
+                                 refresh=RefreshConfig(1, "unused", "unused", "unused"))
+            with patch("dpo_clin.training.train.build_round", return_value=initial) as refresh:
+                train(config)
+                reference = refresh.call_args.kwargs["reference"]
+                self.assertFalse(reference.training or reference.weight.requires_grad)
+                self.assertEqual(reference.weight.item(), 0.0)
+                self.assertEqual(refresh.call_args.kwargs["entropy_threshold"], 0.7)
+            metrics = [json.loads(line) for line in (root / "run/metrics.jsonl").read_text().splitlines()]
+            self.assertAlmostEqual(metrics[0]["loss"], 4 * torch.log(torch.tensor(2.)).item())
+            self.assertAlmostEqual(metrics[0]["explicit_loss"], metrics[0]["latent_loss"])
+            self.assertLess(metrics[1]["loss"], metrics[0]["loss"])
+
     def test_m2dpo_directions_and_initial_loss(self):
         images, reports = preference_inputs([Preference(("left",), ("right",), "GT", "prediction")])
         self.assertEqual(images, [("left",), ("right",)])
@@ -98,3 +163,14 @@ class TrainingTests(unittest.TestCase):
                 self.assertIn("--query-split", stage.call_args_list[-1].args)
             self.assertEqual(final.parent.name, "step-00000001")
             self.assertEqual(json.loads((final.parent / "predictions.json").read_text()), {"A": "Generated report"})
+
+            reference = ToyAdapter(reference=True).eval()
+            with patch("dpo_clin.training.refresh.run_stage", side_effect=fake_stage) as stage, patch(
+                "dpo_clin.counterfactual.build_counterfactuals"
+            ) as build:
+                build_round(ToyAdapter(reference=False), accelerator, config, root / "rounds", 2,
+                            reference=reference, entropy_threshold=0.6)
+                self.assertIs(build.call_args.args[0], reference)
+                self.assertEqual(build.call_args.kwargs["entropy_threshold"], 0.6)
+                args = stage.call_args_list[-1].args
+                self.assertEqual(args[args.index("--counterfactuals") + 1], str(build.call_args.kwargs["output"]))

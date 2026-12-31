@@ -5,6 +5,7 @@ from collections import defaultdict
 from collections.abc import Iterable
 from dataclasses import dataclass
 from functools import lru_cache
+from itertools import chain
 import json
 from pathlib import Path
 import sys
@@ -56,7 +57,7 @@ def read_studies(annotation: Path, split: str, image_root: Path) -> dict[str, St
     return studies
 
 
-def read_rewrites(path: Path, predictions: dict[str, str]) -> dict[str, str]:
+def read_rewrite_rows(path: Path, predictions: dict[str, str]) -> dict[str, dict]:
     rewrites = {}
     with path.open(encoding="utf-8") as handle:
         for number, line in enumerate(handle, start=1):
@@ -71,10 +72,40 @@ def read_rewrites(path: Path, predictions: dict[str, str]) -> dict[str, str]:
                 not isinstance(report, str) or not report.strip()
             ):
                 raise ValueError(f"{path}: invalid or mismatched rewrite for case {case_id!r}.")
-            rewrites[case_id] = report
+            rewrites[case_id] = row
     if predictions.keys() - rewrites.keys():
         raise ValueError(f"{path}: missing rewrites for {len(predictions.keys() - rewrites.keys())} selected cases.")
     return rewrites
+
+
+def read_rewrites(path: Path, predictions: dict[str, str]) -> dict[str, str]:
+    return {key: row["rewritten_gt"] for key, row in read_rewrite_rows(path, predictions).items()}
+
+
+def read_counterfactuals(path: Path, rewrites: dict[str, dict]) -> tuple[dict, dict[str, dict]]:
+    document = json.loads(path.read_text(encoding="utf-8"))
+    rows = {}
+    for row in document["cases"]:
+        key = row["case_id"]
+        if key not in rewrites:
+            continue
+        rewrite = rewrites[key]
+        if key in rows or any(row.get(field) != rewrite[field] for field in ("prediction", "rewritten_gt")):
+            raise ValueError(f"{path}: duplicate or mismatched counterfactual for case {key!r}.")
+        counts = row.get("source_ecd_counts")
+        if not isinstance(counts, dict) or counts != rewrite.get("source_ecd_counts", counts):
+            raise ValueError(f"{path}: inconsistent source ECD counts for case {key!r}.")
+        latent = row.get("latent")
+        if not isinstance(latent, dict) or type(latent.get("verified")) is not bool:
+            raise ValueError(f"{path}: expected a graph verification result for case {key!r}.")
+        if latent["verified"]:
+            negative = latent.get("report")
+            if not isinstance(negative, str) or not negative.strip() or negative.strip() == rewrite["rewritten_gt"].strip():
+                raise ValueError(f"{path}: expected a distinct counterfactual report for case {key!r}.")
+        rows[key] = row
+    if rows.keys() != rewrites.keys():
+        raise ValueError(f"{path}: missing counterfactual results for selected cases.")
+    return document["settings"], rows
 
 
 def extract_signatures(reports: Iterable[str], features: RaTEFeatures, batch_size: int) -> dict[str, Signature]:
@@ -107,11 +138,12 @@ class TextMatch:
 
 class ECDIndex:
     def __init__(self, features: RaTEFeatures, predictions: dict[str, str], training: dict[str, Study],
-                 batch_size: int, threshold: float, text_score_threshold: float, strict_text: bool):
+                 batch_size: int, threshold: float, text_score_threshold: float, strict_text: bool,
+                 counterfactuals: Iterable[str] = ()):
         self.threshold = threshold
         self.text_score_threshold = text_score_threshold
         self.strict_text = strict_text
-        self.query_signatures = extract_signatures(predictions.values(), features, batch_size)
+        self.query_signatures = extract_signatures(chain(predictions.values(), counterfactuals), features, batch_size)
         wanted_counts = {assertion_counts(signature) for signature in self.query_signatures.values() if signature}
         self.groups = defaultdict(dict)
         if not wanted_counts:
@@ -227,23 +259,29 @@ def retrieve(args: argparse.Namespace) -> None:
     if predictions.keys() - queries.keys():
         raise ValueError(f"{len(predictions.keys() - queries.keys())} prediction IDs are missing from the query split.")
     predictions = {key: predictions[key] for key in list(predictions)[:args.limit]}
-    rewrites = read_rewrites(args.rewrites, predictions) if args.rewrites else {}
+    rewrites = read_rewrite_rows(args.rewrites, predictions) if args.rewrites else {}
+    risk_settings, risks = {}, {}
+    if args.counterfactuals:
+        if not rewrites:
+            raise ValueError("--counterfactuals requires --rewrites.")
+        risk_settings, risks = read_counterfactuals(args.counterfactuals, rewrites)
     training = read_studies(args.train_annotation, "train", args.train_image_root)
     shared_dataset = (args.query_annotation.resolve() == args.train_annotation.resolve() or
                       args.query_image_root.resolve() == args.train_image_root.resolve())
 
     features = RaTEFeatures(args.ner_model, args.embedding_model, args.device, args.batch_size)
     print(f"Indexing {len(training)} training reports for {len(predictions)} queries", flush=True)
+    negatives = (row["latent"]["report"] for row in risks.values() if row["latent"]["verified"])
     index = ECDIndex(features, predictions, training, args.batch_size, args.threshold,
-                     args.text_score_threshold, args.strict_text)
+                     args.text_score_threshold, args.strict_text, negatives)
     candidates = lru_cache(maxsize=128)(index.candidates)
     visual = None
-    rows = []
-    for case_id, prediction in predictions.items():
-        query = queries[case_id]
+
+    def search(query: Study, report: str) -> dict:
+        nonlocal visual
         query_images = set(query.images)
-        pool = [candidate for candidate in candidates(index.query_signatures[prediction])
-                if not (shared_dataset and candidate.study.case_id == case_id)
+        pool = [candidate for candidate in candidates(index.query_signatures[report])
+                if not (shared_dataset and candidate.study.case_id == query.case_id)
                 and query_images.isdisjoint(candidate.study.images)]
         # A candidate can contribute only if every query view can be assigned to a distinct image.
         visual_pool = [candidate for candidate in pool if len(candidate.study.images) >= len(query.images)]
@@ -255,11 +293,7 @@ def retrieve(args: argparse.Namespace) -> None:
         study = match.candidate.study if match else None
         counts = match.candidate.counts if match else None
         best_view = max(match.views, key=lambda view: view.similarity) if match else None
-        rows.append({
-            "case_id": case_id,
-            "query_image_paths": [str(path) for path in query.images],
-            "prediction": prediction,
-            "rewritten_gt": rewrites.get(case_id),
+        return {
             "text_candidate_count": len(pool),
             "visual_candidate_count": len(visual_pool),
             "text_score": counts.score if counts else None,
@@ -273,12 +307,32 @@ def retrieve(args: argparse.Namespace) -> None:
                                     "cosine_similarity": view.similarity} for view in match.views] if match else [],
             "visual_similarity_sum": match.score_sum if match else None,
             "visual_similarity": match.score_sum / len(match.views) if match else None,
-        })
+        }
+
+    rows = []
+    for case_id, prediction in predictions.items():
+        query = queries[case_id]
+        rewrite = rewrites.get(case_id, {})
+        row = {"case_id": case_id, "query_image_paths": [str(path) for path in query.images],
+               "prediction": prediction, "rewritten_gt": rewrite.get("rewritten_gt"),
+               **search(query, prediction)}
+        if "source_ecd_counts" in rewrite:
+            row["source_ecd_counts"] = rewrite["source_ecd_counts"]
+        if risks:
+            row["source_ecd_counts"] = risks[case_id]["source_ecd_counts"]
+            latent = risks[case_id]["latent"]
+            # The counterfactual has its own text pool and its own visual match,
+            # even when the explicit branch has no usable training image.
+            if latent["verified"]:
+                latent.update(search(query, latent["report"]))
+            row["latent"] = latent
+        rows.append(row)
     write_json(args.output, {
         "settings": {"threshold": args.threshold, "ner_model": args.ner_model,
                      "embedding_model": args.embedding_model, "medklip_checkpoint": str(args.medklip_checkpoint),
                      "query_split": args.query_split, "train_split": "train", "train_studies": len(training),
                      "text_filter": "strict" if args.strict_text else "weighted",
+                     "latent_risk": risk_settings or None,
                      "text_score_threshold": None if args.strict_text else args.text_score_threshold,
                      "visual_ranking": "one_to_one_cosine_sum"},
         "cases": rows,
@@ -297,6 +351,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--train-image-root", required=True, type=Path)
     parser.add_argument("--medklip-checkpoint", required=True, type=Path)
     parser.add_argument("--rewrites", type=Path, help="Optional JSONL from dpo-clin-ecd rewrite.")
+    parser.add_argument("--counterfactuals", type=Path, help="Verified §4.4 reports from dpo-clin-counterfactual.")
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--threshold", default=0.4, type=float)
     text_filter = parser.add_mutually_exclusive_group()
@@ -311,7 +366,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--limit", type=positive_int, help="Limit queries for a smoke test.")
     try:
         retrieve(parser.parse_args(argv))
-    except (OSError, ValueError, RuntimeError) as exc:
+    except (OSError, ValueError, RuntimeError, KeyError, TypeError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
     return 0

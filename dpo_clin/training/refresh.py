@@ -42,7 +42,8 @@ def run_stage(module: str, *args: str) -> None:
     subprocess.run([sys.executable, "-m", module, *args], check=True)
 
 
-def build_round(adapter, accelerator, options: RefreshConfig, root: Path, step: int) -> Path:
+def build_round(adapter, accelerator, options: RefreshConfig, root: Path, step: int, *,
+                reference=None, entropy_threshold: float = 0.5) -> Path:
     """Called by the main rank at an optimizer-step boundary after saving state."""
     ready = root / f"step-{step:08d}"
     if ready.is_dir():
@@ -88,12 +89,22 @@ def build_round(adapter, accelerator, options: RefreshConfig, root: Path, step: 
     if not retrieved.is_file():
         run_stage("dpo_clin.cli", "rewrite", "--diagnosis", str(diagnostics), "--config", options.openai_config,
                   "--output", str(rewrites), "--resume")
+        risk_args = []
+        if reference is not None:
+            from ..counterfactual import build_counterfactuals
+
+            risks = pending / "counterfactuals.json"
+            if not risks.is_file():
+                build_counterfactuals(reference, diagnosis=diagnostics, rewrites=rewrites,
+                                      annotation=Path(options.annotation), image_root=Path(options.image_root),
+                                      output=risks, device=options.data_device, entropy_threshold=entropy_threshold)
+            risk_args = ["--counterfactuals", str(risks)]
         text_filter = ["--strict-text"] if options.strict_text else ["--text-score-threshold", str(options.text_score_threshold)]
         run_stage("dpo_clin.retrieval", "--predictions", str(predictions), "--rewrites", str(rewrites),
                   "--query-annotation", options.annotation, "--query-split", "train", "--query-image-root", options.image_root,
                   "--train-annotation", options.annotation, "--train-image-root", options.image_root,
                   "--medklip-checkpoint", options.medklip_checkpoint, "--device", options.data_device,
-                  "--output", str(retrieved), *text_filter)
+                  "--output", str(retrieved), *text_filter, *risk_args)
     read_preferences(retrieved)
     pending.rename(ready)
     return ready / "quadruplets.json"

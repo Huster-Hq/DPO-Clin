@@ -5,9 +5,10 @@ from pathlib import Path
 from PIL import Image
 import torch
 from torch import nn
-from transformers import AutoImageProcessor, LlamaForCausalLM, LlamaTokenizer, SwinModel
+from transformers import AutoImageProcessor, LlamaForCausalLM, LlamaTokenizer, LlamaTokenizerFast, SwinModel
 
 from .loss import completion_logprobs
+from .uncertainty import ReferenceScorer
 
 PROMPT = 'Generate a comprehensive and detailed diagnosis report for this chest xray image.'
 
@@ -90,6 +91,10 @@ class R2GenGPTAdapter(nn.Module):
         out = self.language(inputs_embeds=torch.cat((prefix, embeds), dim=1), attention_mask=attention,
                             use_cache=False, return_dict=True)
         return completion_logprobs(out.logits, encoded.input_ids, encoded.attention_mask).reshape(len(studies), 2)
+
+    def entity_scorer(self, vocabulary: dict[str, set[str]]) -> ReferenceScorer:
+        offsets = LlamaTokenizerFast.from_pretrained(self.tokenizer.name_or_path)
+        return ReferenceScorer(self, vocabulary, offsets)
 
     @torch.no_grad()
     def generate(self, studies: list[tuple[str, ...]], **settings) -> list[str]:

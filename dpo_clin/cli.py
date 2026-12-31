@@ -73,7 +73,8 @@ def diagnose(args: argparse.Namespace) -> None:
         entities = features.extract(texts)
         for index, case_id in enumerate(batch):
             predicted, gt = entities[2 * index:2 * index + 2]
-            sets = match_entities(predicted, gt, features.similarities(predicted, gt), threshold)
+            sets = match_entities(predicted, gt, features.similarities(predicted, gt), threshold,
+                                  prediction_text=predictions[case_id])
             cases.append({"case_id": case_id, "prediction": predictions[case_id],
                           "gt": references[case_id], "ecd": sets})
     write_json(args.output, {"settings": {"domain": "cxr", "threshold": threshold,
@@ -82,7 +83,7 @@ def diagnose(args: argparse.Namespace) -> None:
     print(f"Wrote ECD diagnostics for {len(cases)} cases to {args.output}")
 
 
-def read_diagnosis(path: Path) -> list[dict]:
+def load_diagnosis(path: Path) -> dict:
     document = json.loads(path.read_text(encoding="utf-8"))
     cases = document.get("cases") if isinstance(document, dict) else None
     if not isinstance(cases, list) or not cases:
@@ -101,7 +102,11 @@ def read_diagnosis(path: Path) -> list[dict]:
         if case["case_id"] in seen:
             raise ValueError(f"Duplicate case ID at position {number} in {path}.")
         seen.add(case["case_id"])
-    return cases
+    return document
+
+
+def read_diagnosis(path: Path) -> list[dict]:
+    return load_diagnosis(path)["cases"]
 
 
 def pending_cases(handle, cases: list[dict], rewriter: OpenAIRewriter) -> Iterator[dict]:
@@ -139,6 +144,7 @@ def rewrite(args: argparse.Namespace) -> None:
             except RuntimeError as exc:
                 raise RuntimeError(f"Case {case['case_id']!r}: {exc}") from None
             row = {"case_id": case["case_id"], "prediction": case["prediction"], "rewritten_gt": rewritten,
+                   "source_ecd_counts": {key: len(items) for key, items in case["ecd"].items()},
                    "model": settings.model, "request_sha256": rewriter.fingerprint(case)}
             handle.write(json.dumps(row, ensure_ascii=False) + "\n")
             handle.flush()
